@@ -22,8 +22,10 @@ QTY_NUM_UNIT_RE = re.compile(r"^(\d+(?:[.,]\d+)?)\s*([A-Za-z]+)?$")
 
 
 def fix_ocr_text(text: str) -> str:
-    """Fix common OCR artifacts on scanned pages (speckle dots, Ø read as 0/O)."""
+    """Fix common OCR artifacts on scanned pages (speckle dots, Ø read as 0/O, missing comma space)."""
     s = text.replace("·", "").strip()
+    # Insert a space after a comma between letters ("Grease,lithium" -> "Grease, lithium"), not in numbers ("5,77").
+    s = re.sub(r"(?<=[A-Za-z]),(?=[A-Za-z])", ", ", s)
     # Replace leading 0/O before 2-3 digits in diameter dimensions (e.g. 040x210 -> Ø40x210).
     s = re.sub(r"\b[0O](\d{2,3})(?=[x×])", r"Ø\1", s)
     s = re.sub(r"(?<=[x×])[0O](\d{2,3})(?=[x×]|\b|$)", r"Ø\1", s)

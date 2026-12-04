@@ -26,7 +26,7 @@ def process_pdf(pdf_path: Path) -> dict:
     for page_index, page in enumerate(doc):
         scan = is_scan_page(page)
         words = get_page_words(page)
-        raw_boms = extract_page_boms(words, page.rect.width, page.rect.height)
+        raw_boms = extract_page_boms(words, page.rect.width, page.rect.height, is_scan=scan)
         boms = [
             {
                 "assembly": b["assembly"],

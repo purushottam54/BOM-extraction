@@ -56,7 +56,7 @@ def main() -> int:
                 continue
 
             o_words = _extract_ocr_words(page)
-            o_boms = extract_page_boms(o_words, page.rect.width, page.rect.height)
+            o_boms = extract_page_boms(o_words, page.rect.width, page.rect.height, is_scan=True)
             o_rows = _rows_by_item(o_boms, is_scan=True)
 
             total_pages += 1

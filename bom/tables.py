@@ -400,17 +400,49 @@ def _should_merge_blocks(prev_rows: list[dict[str, Any]], next_rows: list[dict[s
 
 def _filter_increasing_run(
     anchors: list[tuple[str, float, tuple[str, int]]],
+    is_scan: bool = False,
 ) -> list[tuple[str, float, tuple[str, int]]]:
-    """Keep the longest valid increasing item-number run, dropping everything from the first break."""
+    """Keep the valid increasing item-number run, repairing single-row OCR digit outliers.
+
+    If OCR misreads one item (e.g. 6 as 9 in 5, 9, 7, 8), repair the outlier to
+    preserve the run instead of truncating the rest of the table.
+    """
     if not anchors:
         return []
     kept = [anchors[0]]
     run_prefix, prev_num = anchors[0][2]
-    for tok, yc, (prefix, num) in anchors[1:]:
-        if prefix != run_prefix or num <= prev_num:
+    i = 1
+    while i < len(anchors):
+        tok, yc, (prefix, num) = anchors[i]
+        if prefix != run_prefix:
             break
-        kept.append((tok, yc, (prefix, num)))
-        prev_num = num
+        if num > prev_num:
+            kept.append((tok, yc, (prefix, num)))
+            prev_num = num
+            i += 1
+            continue
+
+        # Single-row OCR outlier: kept[-1] jumped ahead (e.g. 5 -> 9 -> 7 -> 8).
+        if is_scan and len(kept) >= 2 and kept[-2][2][1] < num:
+            next_ok = (i + 1 < len(anchors) and anchors[i + 1][2][0] == run_prefix and anchors[i + 1][2][1] > num)
+            if next_ok or num == kept[-2][2][1] + 2:
+                repaired_num = kept[-2][2][1] + 1
+                kept[-1] = (f"{run_prefix}{repaired_num}", kept[-1][1], (run_prefix, repaired_num))
+                kept.append((tok, yc, (prefix, num)))
+                prev_num = num
+                i += 1
+                continue
+
+        # Single-row OCR outlier: current row dropped behind (e.g. 8 -> 6 -> 10).
+        if is_scan and i + 1 < len(anchors) and anchors[i + 1][2][0] == run_prefix and anchors[i + 1][2][1] > prev_num:
+            repaired_num = prev_num + 1
+            if repaired_num < anchors[i + 1][2][1]:
+                kept.append((f"{run_prefix}{repaired_num}", yc, (run_prefix, repaired_num)))
+                prev_num = repaired_num
+                i += 1
+                continue
+
+        break
     return kept
 
 
@@ -477,7 +509,7 @@ def _recover_missing_anchors(
             trail_txt = " ".join(w["text"] for ln in trailing_lines for w in ln).upper()
             is_title_block = bool(
                 re.search(
-                    r"\b(?:DRAWN|CHECKED|APPROVED|TITLE|SCALE|COMPANY|TRAINING)\b"
+                    r"\b(?:DRAWN|CHECKED|APPROVED|TITLE|SCALE|SHEET|MASS|FINISH|MATERIAL)\b"
                     r"|\b\d{2}/\d{2}/\d{2,4}\b"
                     r"|\b\d{1,2}\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+\d{2,4}\b",
                     trail_txt,
@@ -490,6 +522,15 @@ def _recover_missing_anchors(
     return recovered
 
 
+def _ocr_normalize_item_token(raw_tok: str) -> str:
+    """Normalize common OCR confusions (I/l/| -> 1, O -> 0) for numeric item tokens."""
+    s = raw_tok.strip()
+    mapped = s.replace("I", "1").replace("l", "1").replace("|", "1").replace("O", "0")
+    if mapped.isdigit():
+        return mapped
+    return s.upper()
+
+
 def extract_header_rows(
     header: dict[str, Any],
     all_headers: list[dict[str, Any]],
@@ -497,6 +538,7 @@ def extract_header_rows(
     page_width: float,
     page_height: float,
     med_h: float,
+    is_scan: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract raw string rows for a single BOM header candidate."""
     bands = _compute_column_bands(header, all_headers, page_width, med_h)
@@ -557,14 +599,15 @@ def extract_header_rows(
         for w in ln:
             xc = (w["x0"] + w["x1"]) * 0.5
             if item_band[1] <= xc <= item_band[2]:
-                tok = w["text"].strip().upper()
+                raw_txt = w["text"].strip()
+                tok = _ocr_normalize_item_token(raw_txt) if is_scan else raw_txt.upper()
                 if ITEM_TOKEN_RE.match(tok):
                     parsed = _parse_item_scheme(tok)
                     if parsed is not None:
-                        raw_anchors.append((w["text"].strip(), ly, parsed))
+                        raw_anchors.append((tok if is_scan else raw_txt, ly, parsed))
                         break
 
-    raw_anchors = _filter_increasing_run(raw_anchors)
+    raw_anchors = _filter_increasing_run(raw_anchors, is_scan=is_scan)
     if not raw_anchors:
         return []
 
@@ -676,10 +719,33 @@ def extract_header_rows(
     return rows
 
 
+def get_header_crop_regions(
+    headers: list[dict[str, Any]],
+    page_width: float,
+    page_height: float,
+    med_h: float,
+) -> list[tuple[float, float, float, float]]:
+    """Return (x0, y0, x1, y1) PDF-point bounding boxes around each detected BOM header."""
+    regions: list[tuple[float, float, float, float]] = []
+    for h in headers:
+        bands = _compute_column_bands(h, headers, page_width, med_h)
+        rx0 = max(0.0, bands[0][1] - 2.0 * med_h)
+        rx1 = min(page_width, bands[-1][2] + 2.0 * med_h)
+        if h["direction"] == "down":
+            ry0 = max(0.0, h["y0"] - 2.0 * med_h)
+            ry1 = page_height
+        else:
+            ry0 = 0.0
+            ry1 = min(page_height, h["y1"] + 2.0 * med_h)
+        regions.append((rx0, ry0, rx1, ry1))
+    return regions
+
+
 def extract_page_boms(
     words: list[dict[str, Any]],
     page_width: float,
     page_height: float,
+    is_scan: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract all BOMs from a page, merging continued blocks."""
     headers = find_bom_headers(words, page_width, page_height)
@@ -691,7 +757,7 @@ def extract_page_boms(
 
     boms: list[dict[str, Any]] = []
     for h in headers_sorted:
-        rows = extract_header_rows(h, headers_sorted, words, page_width, page_height, med_h)
+        rows = extract_header_rows(h, headers_sorted, words, page_width, page_height, med_h, is_scan=is_scan)
         if not rows:
             continue
         if boms and _should_merge_blocks(boms[-1]["rows"], rows):

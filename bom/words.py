@@ -4,6 +4,7 @@ All coordinates are returned in PDF points with origin at the top-left of the pa
 """
 from __future__ import annotations
 
+import statistics
 from typing import Any
 
 import cv2
@@ -15,6 +16,8 @@ from rapidocr_onnxruntime import RapidOCR
 SCAN_WORD_THRESHOLD = 15
 SCAN_RENDER_DPI = 300
 MAX_SKEW_DEGREES = 10.0
+# Keep 300-DPI pages fast in pass 1, then re-OCR cropped table regions at full resolution.
+OCR_MAX_SIDE_LEN = 2500
 
 _ocr_engine: RapidOCR | None = None
 
@@ -23,7 +26,7 @@ def _get_ocr_engine() -> RapidOCR:
     """Lazily initialize RapidOCR once so ONNX models are not reloaded per page."""
     global _ocr_engine
     if _ocr_engine is None:
-        _ocr_engine = RapidOCR()
+        _ocr_engine = RapidOCR(max_side_len=OCR_MAX_SIDE_LEN)
     return _ocr_engine
 
 
@@ -134,11 +137,30 @@ def _split_ocr_item_into_words(
 
     # Use character boxes when available (return_word_box=True) to recover spaces.
     if len(item) >= 5 and item[3] and item[4] and len(item[3]) == len(item[4]):
+        # Keep ditto tokens like "-DO-" or "- DO -" intact as a single word.
+        compact = cleaned.replace(" ", "").upper()
+        if compact in ("-DO-", "-D0-", "-OA-", "-O0-", "-0O-", "-OD-", "DO.", "''"):
+            xs = [pt[0] for pt in box]
+            ys = [pt[1] for pt in box]
+            return [{
+                "text": cleaned,
+                "x0": float(min(xs) / scale),
+                "y0": float(min(ys) / scale),
+                "x1": float(max(xs) / scale),
+                "y1": float(max(ys) / scale),
+            }]
+
         char_boxes = item[3]
         chars = item[4]
+        char_widths = [
+            max(pt[0] for pt in cb) - min(pt[0] for pt in cb)
+            for cb, ch in zip(char_boxes, chars)
+            if ch != " "
+        ]
         line_ys = [pt[1] for pt in box]
         line_h = max(line_ys) - min(line_ys)
-        gap_thresh = 0.28 * line_h
+        med_char_w = float(statistics.median(char_widths)) if char_widths else 0.5 * line_h
+        gap_thresh = 1.05 * med_char_w
 
         groups: list[tuple[list[str], list[Any]]] = [([], [])]
         for idx, (cbox, ch) in enumerate(zip(char_boxes, chars)):
@@ -147,9 +169,10 @@ def _split_ocr_item_into_words(
                     groups.append(([], []))
                 continue
             if idx > 0 and groups[-1][0]:
+                prev_ch = chars[idx - 1]
                 prev_x1 = max(pt[0] for pt in char_boxes[idx - 1])
                 curr_x0 = min(pt[0] for pt in cbox)
-                if (curr_x0 - prev_x1) > gap_thresh:
+                if prev_ch not in ("-", ".") and ch not in ("-", ".") and (curr_x0 - prev_x1) > gap_thresh:
                     groups.append(([], []))
             groups[-1][0].append(ch)
             groups[-1][1].append(cbox)
@@ -203,3 +226,49 @@ def get_page_words(page: pymupdf.Page) -> list[dict[str, Any]]:
     if is_scan_page(page):
         return _extract_ocr_words(page)
     return _extract_text_layer_words(page)
+
+
+def refine_scan_words_for_regions(
+    page: pymupdf.Page,
+    base_words: list[dict[str, Any]],
+    regions: list[tuple[float, float, float, float]],
+) -> list[dict[str, Any]]:
+    """Two-pass OCR: re-OCR each detected table crop at full 300 DPI without downscaling."""
+    if not regions:
+        return base_words
+
+    bgr, scale = _render_page_bgr(page, dpi=SCAN_RENDER_DPI)
+    level_bgr = deskew_image(bgr)
+    h_px, w_px = level_bgr.shape[:2]
+    ocr = _get_ocr_engine()
+
+    refined = [
+        w for w in base_words
+        if not any(
+            rx0 <= (w["x0"] + w["x1"]) * 0.5 <= rx1 and ry0 <= (w["y0"] + w["y1"]) * 0.5 <= ry1
+            for rx0, ry0, rx1, ry1 in regions
+        )
+    ]
+
+    for rx0, ry0, rx1, ry1 in regions:
+        px0 = max(0, int(rx0 * scale))
+        py0 = max(0, int(ry0 * scale))
+        px1 = min(w_px, int(rx1 * scale))
+        py1 = min(h_px, int(ry1 * scale))
+        if px1 <= px0 or py1 <= py0:
+            continue
+        crop = level_bgr[py0:py1, px0:px1]
+        res, _ = ocr(crop, return_word_box=True)
+        if not res:
+            continue
+        off_x = px0 / scale
+        off_y = py0 / scale
+        for item in res:
+            for w in _split_ocr_item_into_words(item, scale):
+                w["x0"] += off_x
+                w["x1"] += off_x
+                w["y0"] += off_y
+                w["y1"] += off_y
+                refined.append(w)
+
+    return refined
