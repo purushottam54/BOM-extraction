@@ -14,15 +14,27 @@ from pathlib import Path
 
 import pymupdf
 
+from bom.tables import extract_page_boms
+from bom.words import get_page_words
+
 
 def process_pdf(pdf_path: Path) -> dict:
     """Extract BOMs from every page of a single PDF."""
     doc = pymupdf.open(pdf_path)
     pages = []
-    for page_index in range(len(doc)):
+    for page_index, page in enumerate(doc):
+        words = get_page_words(page)
+        raw_boms = extract_page_boms(words, page.rect.width, page.rect.height)
+        boms = [
+            {
+                "assembly": b["assembly"],
+                "rows": b["rows"],
+            }
+            for b in raw_boms
+        ]
         pages.append({
             "page": page_index + 1,
-            "boms": [],
+            "boms": boms,
         })
     return {
         "file": pdf_path.name,
