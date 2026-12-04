@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pymupdf
 
+from bom.clean import clean_bom_rows
 from bom.tables import extract_page_boms
-from bom.words import get_page_words
+from bom.words import get_page_words, is_scan_page
 
 
 def process_pdf(pdf_path: Path) -> dict:
@@ -23,12 +24,13 @@ def process_pdf(pdf_path: Path) -> dict:
     doc = pymupdf.open(pdf_path)
     pages = []
     for page_index, page in enumerate(doc):
+        scan = is_scan_page(page)
         words = get_page_words(page)
         raw_boms = extract_page_boms(words, page.rect.width, page.rect.height)
         boms = [
             {
                 "assembly": b["assembly"],
-                "rows": b["rows"],
+                "rows": clean_bom_rows(b["rows"], is_scan=scan),
             }
             for b in raw_boms
         ]
