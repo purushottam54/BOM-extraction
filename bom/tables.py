@@ -244,7 +244,7 @@ def _detect_direction(
     med_h: float,
 ) -> str:
     """Determine whether BOM rows read 'down' (below header) or 'up' (above header)."""
-    x_pad = max(1.5 * med_h, 12.0)
+    x_pad = 1.5 * med_h
     ix0 = item_cell["x0"] - x_pad
     ix1 = item_cell["x1"] + x_pad
     hy0 = item_cell["y0"]
@@ -355,7 +355,7 @@ def _is_header_repeat_line(line_words: list[dict[str, Any]]) -> bool:
 def _line_has_stop_keyword(line_words: list[dict[str, Any]]) -> bool:
     """Return True if a line contains a non-BOM section keyword (REV, DATE, NOTES, etc.)."""
     line_text = " ".join(w["text"] for w in line_words).upper()
-    # A deleted BOM row like "DELETED AT REV B" is not a revision table.
+    # A deleted/cancelled BOM row may mention REV (revision of deletion) and is not a revision table.
     if re.search(r"\b(?:DELETED|CANCELLED|CANCELED|OMITTED|NOT\s+USED)\b", line_text):
         return False
     if re.search(r"\bSHEET\s+\d+\s+OF\b", line_text):
@@ -475,7 +475,15 @@ def _recover_missing_anchors(
         ]
         if trailing_lines:
             trail_txt = " ".join(w["text"] for ln in trailing_lines for w in ln).upper()
-            if not re.search(r"\b(?:DRAWN|CHECKED|APPROVED|KESTREL|FICTIONAL)\b", trail_txt):
+            is_title_block = bool(
+                re.search(
+                    r"\b(?:DRAWN|CHECKED|APPROVED|TITLE|SCALE|COMPANY|TRAINING)\b"
+                    r"|\b\d{2}/\d{2}/\d{2,4}\b"
+                    r"|\b\d{1,2}\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+\d{2,4}\b",
+                    trail_txt,
+                )
+            )
+            if not is_title_block:
                 syn_num = l_num + item_step
                 recovered.append((f"{l_pref}{syn_num}", cand_y, (l_pref, syn_num)))
 

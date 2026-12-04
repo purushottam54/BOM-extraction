@@ -58,7 +58,6 @@ def main(argv: list[str] | None = None) -> int:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     pdf_files = sorted(args.input_dir.glob("*.pdf"))
-    pdf_files = [p for p in pdf_files if not p.name.startswith("Analyzer-Tensor-BOM-Challenge")]
 
     for pdf_path in pdf_files:
         result = process_pdf(pdf_path)

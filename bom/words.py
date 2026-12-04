@@ -55,7 +55,7 @@ def estimate_skew_angle(bgr: np.ndarray) -> float:
     # Invert binary image so dark drawing lines become foreground.
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    min_len = max(60, int(min(bgr.shape[:2]) * 0.08))
+    min_len = max(1, int(min(bgr.shape[:2]) * 0.08))
     lines = cv2.HoughLinesP(
         binary,
         rho=1,
@@ -138,7 +138,7 @@ def _split_ocr_item_into_words(
         chars = item[4]
         line_ys = [pt[1] for pt in box]
         line_h = max(line_ys) - min(line_ys)
-        gap_thresh = max(0.28 * line_h, 4.0)
+        gap_thresh = 0.28 * line_h
 
         groups: list[tuple[list[str], list[Any]]] = [([], [])]
         for idx, (cbox, ch) in enumerate(zip(char_boxes, chars)):
