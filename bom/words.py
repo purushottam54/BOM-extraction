@@ -122,31 +122,79 @@ def _extract_text_layer_words(page: pymupdf.Page) -> list[dict[str, Any]]:
     return words
 
 
+def _split_ocr_item_into_words(
+    item: tuple[Any, ...],
+    scale: float,
+) -> list[dict[str, Any]]:
+    """Split a RapidOCR line item into word boxes using per-character x-gaps."""
+    box, text, _score = item[:3]
+    cleaned = str(text).strip()
+    if not cleaned:
+        return []
+
+    # Use character boxes when available (return_word_box=True) to recover spaces.
+    if len(item) >= 5 and item[3] and item[4] and len(item[3]) == len(item[4]):
+        char_boxes = item[3]
+        chars = item[4]
+        line_ys = [pt[1] for pt in box]
+        line_h = max(line_ys) - min(line_ys)
+        gap_thresh = max(0.28 * line_h, 4.0)
+
+        groups: list[tuple[list[str], list[Any]]] = [([], [])]
+        for idx, (cbox, ch) in enumerate(zip(char_boxes, chars)):
+            if ch == " ":
+                if groups[-1][0]:
+                    groups.append(([], []))
+                continue
+            if idx > 0 and groups[-1][0]:
+                prev_x1 = max(pt[0] for pt in char_boxes[idx - 1])
+                curr_x0 = min(pt[0] for pt in cbox)
+                if (curr_x0 - prev_x1) > gap_thresh:
+                    groups.append(([], []))
+            groups[-1][0].append(ch)
+            groups[-1][1].append(cbox)
+
+        out: list[dict[str, Any]] = []
+        for g_chars, g_boxes in groups:
+            word_txt = "".join(g_chars).strip()
+            if not word_txt:
+                continue
+            xs = [pt[0] for cb in g_boxes for pt in cb]
+            ys = [pt[1] for cb in g_boxes for pt in cb]
+            out.append({
+                "text": word_txt,
+                "x0": float(min(xs) / scale),
+                "y0": float(min(ys) / scale),
+                "x1": float(max(xs) / scale),
+                "y1": float(max(ys) / scale),
+            })
+        if out:
+            return out
+
+    xs = [pt[0] for pt in box]
+    ys = [pt[1] for pt in box]
+    return [{
+        "text": cleaned,
+        "x0": float(min(xs) / scale),
+        "y0": float(min(ys) / scale),
+        "x1": float(max(xs) / scale),
+        "y1": float(max(ys) / scale),
+    }]
+
+
 def _extract_ocr_words(page: pymupdf.Page) -> list[dict[str, Any]]:
     """Render, deskew, and OCR a scanned page, converting boxes back to PDF points."""
     bgr, scale = _render_page_bgr(page, dpi=SCAN_RENDER_DPI)
     level_bgr = deskew_image(bgr)
 
     ocr = _get_ocr_engine()
-    result, _ = ocr(level_bgr)
+    result, _ = ocr(level_bgr, return_word_box=True)
     if not result:
         return []
 
     words: list[dict[str, Any]] = []
     for item in result:
-        box, text, _score = item
-        cleaned = str(text).strip()
-        if not cleaned:
-            continue
-        xs = [pt[0] for pt in box]
-        ys = [pt[1] for pt in box]
-        words.append({
-            "text": cleaned,
-            "x0": float(min(xs) / scale),
-            "y0": float(min(ys) / scale),
-            "x1": float(max(xs) / scale),
-            "y1": float(max(ys) / scale),
-        })
+        words.extend(_split_ocr_item_into_words(item, scale))
     return words
 
 

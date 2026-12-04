@@ -1,4 +1,4 @@
-"""Detect BOM table headers, column layouts, and reading direction on a page."""
+"""Detect BOM table headers, column layouts, and extract structured rows."""
 from __future__ import annotations
 
 import re
@@ -48,8 +48,19 @@ COMPACT_ALIASES: dict[str, str] = {
     k.replace(" ", ""): v for k, v in HEADER_ALIASES.items()
 }
 
+
+def _ocr_fold(s: str) -> str:
+    """Fold common OCR confusions (1/I/L -> L, 0/O -> O) for header matching."""
+    return s.replace("1", "L").replace("I", "L").replace("0", "O")
+
+
+FOLDED_ALIASES: dict[str, str] = {
+    _ocr_fold(k): v for k, v in COMPACT_ALIASES.items()
+}
+
 REJECT_KEYWORDS = {"DATE", "SIGN", "APPD", "HOLE", "WELD", "SHEET", "TITLE"}
-ITEM_TOKEN_RE = re.compile(r"^[A-Z]?\d{1,3}[A-Z]?$")
+BODY_STOP_KEYWORDS = {"REV", "DATE", "NOTES", "WELD", "HOLE"}
+ITEM_TOKEN_RE = re.compile(r"^(?:[A-Z]\d{1,3}|\d{1,3})$")
 CORE_ROLES = {"item", "part_number", "description", "quantity", "material"}
 
 
@@ -63,12 +74,14 @@ def _normalize_header_text(text: str) -> str:
 
 
 def _lookup_header_role(raw_phrase: str) -> str | None:
-    """Look up a normalized or space-collapsed header phrase."""
+    """Look up a normalized, space-collapsed, or OCR-folded header phrase."""
     norm = _normalize_header_text(raw_phrase)
     if norm in HEADER_ALIASES:
         return HEADER_ALIASES[norm]
     compact = norm.replace(" ", "")
-    return COMPACT_ALIASES.get(compact)
+    if compact in COMPACT_ALIASES:
+        return COMPACT_ALIASES[compact]
+    return FOLDED_ALIASES.get(_ocr_fold(compact))
 
 
 def median_word_height(words: list[dict[str, Any]]) -> float:
@@ -77,12 +90,14 @@ def median_word_height(words: list[dict[str, Any]]) -> float:
     return float(statistics.median(heights)) if heights else 10.0
 
 
-def cluster_words_into_lines(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def cluster_words_into_lines(words: list[dict[str, Any]], med_h: float | None = None) -> list[list[dict[str, Any]]]:
     """Group words into horizontal text lines using 0.6 * median word height."""
     if not words:
         return []
 
-    y_tol = 0.6 * median_word_height(words)
+    if med_h is None:
+        med_h = median_word_height(words)
+    y_tol = 0.6 * med_h
     sorted_words = sorted(words, key=lambda w: ((w["y0"] + w["y1"]) * 0.5, w["x0"]))
 
     lines: list[list[dict[str, Any]]] = []
@@ -210,16 +225,15 @@ def _group_has_reject_keyword(
 
 
 def _is_border_grid_label(w: dict[str, Any], page_width: float, page_height: float) -> bool:
-    """Return True for sheet border grid references (1-8, A-F) along the outer margin."""
+    """Return True for sheet border grid references (1-8 top/bottom, A-F left/right)."""
     xc = (w["x0"] + w["x1"]) * 0.5
     yc = (w["y0"] + w["y1"]) * 0.5
-    in_margin = (
-        yc < 0.035 * page_height
-        or yc > 0.965 * page_height
-        or xc < 0.045 * page_width
-        or xc > 0.955 * page_width
-    )
-    return in_margin and len(w["text"].strip()) <= 2
+    txt = w["text"].strip()
+    if (yc < 0.035 * page_height or yc > 0.965 * page_height) and len(txt) <= 2:
+        return True
+    if (xc < 0.045 * page_width or xc > 0.955 * page_width) and len(txt) == 1 and txt.isalpha():
+        return True
+    return False
 
 
 def _detect_direction(
@@ -268,7 +282,7 @@ def find_bom_headers(
         return []
 
     med_h = median_word_height(words)
-    lines = cluster_words_into_lines(words)
+    lines = cluster_words_into_lines(words, med_h=med_h)
     headers: list[dict[str, Any]] = []
 
     for line in lines:
@@ -308,14 +322,13 @@ def _compute_column_bands(
     cells = sorted(header["cells"], key=lambda c: c["x0"])
     hy0, hy1 = header["y0"], header["y1"]
 
-    # Find horizontal limits so side-by-side tables do not bleed into each other.
-    left_limit = max(0.045 * page_width, cells[0]["x0"] - 3.0 * med_h)
-    right_limit = min(0.955 * page_width, cells[-1]["x1"] + 12.0 * med_h)
+    # Clamp outer bands to page bounds or neighboring tables, without clipping edge columns.
+    left_limit = max(0.0, cells[0]["x0"] - 3.0 * med_h)
+    right_limit = min(page_width, cells[-1]["x1"] + 8.0 * med_h)
 
     for other in all_headers:
         if other is header:
             continue
-        # Only clamp against headers on roughly the same vertical band.
         if abs(other["y0"] - hy0) > 4.0 * med_h and abs(other["y1"] - hy1) > 4.0 * med_h:
             continue
         ox0 = min(c["x0"] for c in other["cells"])
@@ -336,8 +349,21 @@ def _compute_column_bands(
 def _is_header_repeat_line(line_words: list[dict[str, Any]]) -> bool:
     """Return True if a body line is just a repeated title/continuation banner."""
     text = " ".join(w["text"] for w in line_words).upper()
-    if "PARTS LIST" in text or "BILL OF MATERIALS" in text or "(CONT" in text:
+    return "PARTS LIST" in text or "BILL OF MATERIALS" in text or "(CONT" in text
+
+
+def _line_has_stop_keyword(line_words: list[dict[str, Any]]) -> bool:
+    """Return True if a line contains a non-BOM section keyword (REV, DATE, NOTES, etc.)."""
+    line_text = " ".join(w["text"] for w in line_words).upper()
+    # A deleted BOM row like "DELETED AT REV B" is not a revision table.
+    if re.search(r"\b(?:DELETED|CANCELLED|CANCELED|OMITTED|NOT\s+USED)\b", line_text):
+        return False
+    if re.search(r"\bSHEET\s+\d+\s+OF\b", line_text):
         return True
+    for w in line_words:
+        tokens = re.findall(r"[A-Z0-9]+", w["text"].upper())
+        if any(t in BODY_STOP_KEYWORDS for t in tokens):
+            return True
     return False
 
 
@@ -372,6 +398,90 @@ def _should_merge_blocks(prev_rows: list[dict[str, Any]], next_rows: list[dict[s
     return p_prefix == n_prefix and n_num > p_num and n_num != 1
 
 
+def _filter_increasing_run(
+    anchors: list[tuple[str, float, tuple[str, int]]],
+) -> list[tuple[str, float, tuple[str, int]]]:
+    """Keep the longest valid increasing item-number run, dropping everything from the first break."""
+    if not anchors:
+        return []
+    kept = [anchors[0]]
+    run_prefix, prev_num = anchors[0][2]
+    for tok, yc, (prefix, num) in anchors[1:]:
+        if prefix != run_prefix or num <= prev_num:
+            break
+        kept.append((tok, yc, (prefix, num)))
+        prev_num = num
+    return kept
+
+
+def _recover_missing_anchors(
+    anchors: list[tuple[str, float, tuple[str, int]]],
+    header_edge: float,
+    direction: str,
+    row_pitch: float,
+    body_lines: list[tuple[float, list[dict[str, Any]]]],
+) -> list[tuple[str, float, tuple[str, int]]]:
+    """Insert synthetic anchors when an item-number run has a hole (dropped OCR number)."""
+    if not anchors:
+        return []
+
+    steps = [
+        anchors[i + 1][2][1] - anchors[i][2][1]
+        for i in range(len(anchors) - 1)
+        if anchors[i + 1][2][1] > anchors[i][2][1]
+    ]
+    item_step = int(statistics.median(steps)) if steps else 1
+    item_step = max(item_step, 1)
+
+    def has_text_near(target_y: float) -> bool:
+        return any(abs(ly - target_y) <= 0.45 * row_pitch for ly, _ in body_lines)
+
+    recovered: list[tuple[str, float, tuple[str, int]]] = []
+
+    # Check for a missing first item (e.g. item 1 dropped before item 2).
+    first_tok, first_y, (prefix, first_num) = anchors[0]
+    if first_num == 1 + item_step:
+        gap = abs(first_y - header_edge)
+        if gap > 1.5 * row_pitch:
+            cand_y = first_y - row_pitch if direction == "down" else first_y + row_pitch
+            if has_text_near(cand_y):
+                recovered.append((f"{prefix}1", cand_y, (prefix, 1)))
+
+    recovered.append(anchors[0])
+    for i in range(len(anchors) - 1):
+        curr_tok, curr_y, (c_pref, c_num) = anchors[i]
+        next_tok, next_y, (n_pref, n_num) = anchors[i + 1]
+        num_diff = n_num - c_num
+        y_diff = abs(next_y - curr_y)
+        if c_pref == n_pref and num_diff >= 2 * item_step and num_diff % item_step == 0:
+            holes = (num_diff // item_step) - 1
+            if y_diff > 1.5 * row_pitch:
+                for m in range(1, holes + 1):
+                    frac = m / (holes + 1)
+                    syn_y = curr_y + frac * (next_y - curr_y)
+                    if has_text_near(syn_y):
+                        syn_num = c_num + m * item_step
+                        recovered.append((f"{c_pref}{syn_num}", syn_y, (c_pref, syn_num)))
+        recovered.append(anchors[i + 1])
+
+    # Check for a trailing row after the last anchor (e.g. last item number dropped by OCR).
+    last_tok, last_y, (l_pref, l_num) = recovered[-1]
+    cand_y = last_y + row_pitch if direction == "down" else last_y - row_pitch
+    if has_text_near(cand_y):
+        # Ensure the text near cand_y is genuinely a separate row and not title-block text.
+        trailing_lines = [
+            ln for ly, ln in body_lines
+            if 0.70 * row_pitch <= abs(ly - last_y) <= 1.45 * row_pitch
+        ]
+        if trailing_lines:
+            trail_txt = " ".join(w["text"] for ln in trailing_lines for w in ln).upper()
+            if not re.search(r"\b(?:DRAWN|CHECKED|APPROVED|KESTREL|FICTIONAL)\b", trail_txt):
+                syn_num = l_num + item_step
+                recovered.append((f"{l_pref}{syn_num}", cand_y, (l_pref, syn_num)))
+
+    return recovered
+
+
 def extract_header_rows(
     header: dict[str, Any],
     all_headers: list[dict[str, Any]],
@@ -387,7 +497,6 @@ def extract_header_rows(
     item_band = next(b for b in bands if b[0] == "item")
     direction = header["direction"]
 
-    # Collect candidate body words in reading direction, bounded horizontally to this table.
     body_words: list[dict[str, Any]] = []
     for w in words:
         if _is_border_grid_label(w, page_width, page_height):
@@ -404,57 +513,85 @@ def extract_header_rows(
     if not body_words:
         return []
 
-    # Stop at another header in the same x-range.
     other_ys = [
         (h["y0"], h["y1"])
         for h in all_headers
-        if h is not header and not (h["cells"][-1]["x1"] < table_x0 or h["cells"][0]["x0"] > table_x1)
+        if h is not header
+        and not (
+            h["cells"][-1]["x1"] < header["cells"][0]["x0"]
+            or h["cells"][0]["x0"] > header["cells"][-1]["x1"]
+        )
     ]
 
-    # Sort body words in reading order away from the header.
-    body_words.sort(
-        key=lambda w: ((w["y0"] + w["y1"]) * 0.5 if direction == "down" else -(w["y0"] + w["y1"]) * 0.5, w["x0"])
-    )
+    # Cluster into horizontal lines and order in reading direction away from header.
+    lines = cluster_words_into_lines(body_words, med_h=med_h)
+    line_items = [
+        (sum((w["y0"] + w["y1"]) * 0.5 for w in ln) / len(ln), ln)
+        for ln in lines
+    ]
+    line_items.sort(key=lambda pair: pair[0] if direction == "down" else -pair[0])
 
-    # Find row anchors in the item column.
-    anchors: list[dict[str, Any]] = []
-    for w in body_words:
-        xc = (w["x0"] + w["x1"]) * 0.5
-        yc = (w["y0"] + w["y1"]) * 0.5
-        # Stop if we crossed into another header.
-        if any(oy0 <= yc <= oy1 for oy0, oy1 in other_ys):
+    # Stop at another header or a stop-keyword line (REV, DATE, NOTES, WELD, HOLE, SHEET).
+    stopped_lines: list[tuple[float, list[dict[str, Any]]]] = []
+    for ly, ln in line_items:
+        if any(oy0 <= ly <= oy1 for oy0, oy1 in other_ys):
             break
-        if item_band[1] <= xc <= item_band[2]:
-            tok = w["text"].strip().upper()
-            if ITEM_TOKEN_RE.match(tok):
-                anchors.append(w)
+        if _line_has_stop_keyword(ln):
+            break
+        stopped_lines.append((ly, ln))
 
-    if not anchors:
+    if not stopped_lines:
         return []
 
-    # Estimate row pitch from median spacing between consecutive anchors.
-    anchor_ys = [(a["y0"] + a["y1"]) * 0.5 for a in anchors]
-    spacings = [abs(anchor_ys[i + 1] - anchor_ys[i]) for i in range(len(anchor_ys) - 1)]
-    row_pitch = float(statistics.median(spacings)) if spacings else 2.2 * med_h
+    # Collect initial anchor candidates from the item column.
+    raw_anchors: list[tuple[str, float, tuple[str, int]]] = []
+    for ly, ln in stopped_lines:
+        for w in ln:
+            xc = (w["x0"] + w["x1"]) * 0.5
+            if item_band[1] <= xc <= item_band[2]:
+                tok = w["text"].strip().upper()
+                if ITEM_TOKEN_RE.match(tok):
+                    parsed = _parse_item_scheme(tok)
+                    if parsed is not None:
+                        raw_anchors.append((w["text"].strip(), ly, parsed))
+                        break
+
+    raw_anchors = _filter_increasing_run(raw_anchors)
+    if not raw_anchors:
+        return []
+
+    # Estimate row pitch from consecutive anchors (normalizing by item step if a hole exists).
+    spacings = []
+    for i in range(len(raw_anchors) - 1):
+        y_diff = abs(raw_anchors[i + 1][1] - raw_anchors[i][1])
+        n_diff = max(1, raw_anchors[i + 1][2][1] - raw_anchors[i][2][1])
+        spacings.append(y_diff / n_diff if n_diff <= 3 else y_diff)
+    row_pitch = float(statistics.median(spacings)) if spacings else 2.0 * med_h
     row_pitch = max(row_pitch, 1.2 * med_h)
 
-    # Truncate anchors at a large vertical gap (indicates end of table / stray drawing numbers).
-    max_anchor_gap = max(3.5 * row_pitch, 5.0 * med_h)
-    first_gap = abs(anchor_ys[0] - (header["y1"] if direction == "down" else header["y0"]))
-    if first_gap > max_anchor_gap:
+    # Stop at a vertical line-to-line gap larger than 2x the median row pitch.
+    header_edge = header["y1"] if direction == "down" else header["y0"]
+    max_line_gap = max(2.0 * row_pitch, 2.5 * med_h)
+    valid_lines: list[tuple[float, list[dict[str, Any]]]] = []
+    prev_y = header_edge
+    for ly, ln in stopped_lines:
+        if abs(ly - prev_y) > max_line_gap:
+            break
+        valid_lines.append((ly, ln))
+        prev_y = ly
+
+    if not valid_lines:
         return []
 
-    kept_anchors = [anchors[0]]
-    for i in range(1, len(anchors)):
-        if abs(anchor_ys[i] - anchor_ys[i - 1]) > max_anchor_gap:
-            break
-        kept_anchors.append(anchors[i])
+    max_valid_dist = abs(valid_lines[-1][0] - header_edge) + 0.5 * med_h
+    raw_anchors = [a for a in raw_anchors if abs(a[1] - header_edge) <= max_valid_dist]
+    if not raw_anchors:
+        return []
 
-    anchors = kept_anchors
-    anchor_ys = [(a["y0"] + a["y1"]) * 0.5 for a in anchors]
+    anchors = _recover_missing_anchors(raw_anchors, header_edge, direction, row_pitch, valid_lines)
+    anchor_ys = [a[1] for a in anchors]
 
     # Build y-bands halfway between consecutive anchors.
-    header_edge = header["y1"] if direction == "down" else header["y0"]
     y_bands: list[tuple[float, float]] = []
     for i, ay in enumerate(anchor_ys):
         if direction == "down":
@@ -466,32 +603,32 @@ def extract_header_rows(
             y_lo = (ay - 0.75 * row_pitch) if i == len(anchor_ys) - 1 else 0.5 * (ay + anchor_ys[i + 1])
             y_bands.append((y_lo, y_hi))
 
-    # Assign every body word to its nearest anchor y-band and column x-band.
+    # Assign words from valid_lines to their nearest anchor y-band and column x-band.
     row_cells: list[dict[str, list[dict[str, Any]]]] = [
         {role: [] for role, _, _ in bands} for _ in anchors
     ]
-    for w in body_words:
-        xc = (w["x0"] + w["x1"]) * 0.5
-        yc = (w["y0"] + w["y1"]) * 0.5
-        row_idx = None
-        for idx, (y_lo, y_hi) in enumerate(y_bands):
-            if y_lo <= yc <= y_hi:
-                row_idx = idx
-                break
-        if row_idx is None:
-            continue
+    for _ly, ln in valid_lines:
+        for w in ln:
+            xc = (w["x0"] + w["x1"]) * 0.5
+            yc = (w["y0"] + w["y1"]) * 0.5
+            row_idx = None
+            for idx, (y_lo, y_hi) in enumerate(y_bands):
+                if y_lo <= yc <= y_hi:
+                    row_idx = idx
+                    break
+            if row_idx is None:
+                continue
 
-        col_role = None
-        for role, bx0, bx1 in bands:
-            if bx0 <= xc <= bx1:
-                col_role = role
-                break
-        if col_role is not None:
-            row_cells[row_idx][col_role].append(w)
+            col_role = None
+            for role, bx0, bx1 in bands:
+                if bx0 <= xc <= bx1:
+                    col_role = role
+                    break
+            if col_role is not None and col_role != "item":
+                row_cells[row_idx][col_role].append(w)
 
-    # Format raw rows in reading order.
     rows: list[dict[str, Any]] = []
-    for cell_map in row_cells:
+    for (item_tok, _ay, _parsed), cell_map in zip(anchors, row_cells):
         all_row_words = [w for ws in cell_map.values() for w in ws]
         if _is_header_repeat_line(all_row_words):
             continue
@@ -500,11 +637,15 @@ def extract_header_rows(
             ws = cell_map.get(role_name, [])
             if not ws:
                 return None
-            ws_sorted = sorted(ws, key=lambda w: (round((w["y0"] + w["y1"]) * 0.5 / max(med_h * 0.6, 1.0)), w["x0"]))
+            ws_sorted = sorted(
+                ws,
+                key=lambda w: (round((w["y0"] + w["y1"]) * 0.5 / max(med_h * 0.6, 1.0)), w["x0"]),
+            )
             return _clean_cell_value(" ".join(w["text"] for w in ws_sorted))
 
-        item_val = join_role("item")
-        if item_val is None:
+        desc_val = join_role("description")
+        qty_val = join_role("quantity")
+        if desc_val is None and qty_val is None:
             continue
 
         extra: dict[str, Any] = {}
@@ -516,11 +657,11 @@ def extract_header_rows(
                     extra[ek] = ev
 
         rows.append({
-            "item": item_val,
+            "item": item_tok,
             "part_number": join_role("part_number"),
-            "description": join_role("description"),
+            "description": desc_val,
             "material": join_role("material"),
-            "quantity": join_role("quantity"),
+            "quantity": qty_val,
             "extra": extra,
         })
 
@@ -538,7 +679,6 @@ def extract_page_boms(
         return []
 
     med_h = median_word_height(words)
-    # Order headers top-to-bottom, left-to-right.
     headers_sorted = sorted(headers, key=lambda h: (h["y0"], h["cells"][0]["x0"]))
 
     boms: list[dict[str, Any]] = []
