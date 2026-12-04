@@ -19,7 +19,12 @@ MAX_SKEW_DEGREES = 10.0
 # Keep 300-DPI pages fast in pass 1, then re-OCR cropped table regions at full resolution.
 OCR_MAX_SIDE_LEN = 2500
 
+# --- Claude's Fix 1: Constants for word splitting ---
+SPACE_GAP_RATIO = 0.45   # gap wider than this x median char width = a space
+PUNCT_GAP_RATIO = 1.2    # next to "-" or ".": only a much wider gap splits
+
 _ocr_engine: RapidOCR | None = None
+_crop_engine: RapidOCR | None = None
 
 
 def _get_ocr_engine() -> RapidOCR:
@@ -28,6 +33,13 @@ def _get_ocr_engine() -> RapidOCR:
     if _ocr_engine is None:
         _ocr_engine = RapidOCR(max_side_len=OCR_MAX_SIDE_LEN)
     return _ocr_engine
+
+# --- Claude's Fix 3: Crop engine with higher resolution limit ---
+def _get_crop_engine() -> RapidOCR:
+    global _crop_engine
+    if _crop_engine is None:
+        _crop_engine = RapidOCR(max_side_len=6000)
+    return _crop_engine
 
 
 def is_scan_page(page: pymupdf.Page) -> bool:
@@ -160,7 +172,9 @@ def _split_ocr_item_into_words(
         line_ys = [pt[1] for pt in box]
         line_h = max(line_ys) - min(line_ys)
         med_char_w = float(statistics.median(char_widths)) if char_widths else 0.5 * line_h
-        gap_thresh = 1.05 * med_char_w
+        
+        # --- Claude's Fix 1: Replaced gap threshold and punctuation logic ---
+        gap_thresh = SPACE_GAP_RATIO * med_char_w
 
         groups: list[tuple[list[str], list[Any]]] = [([], [])]
         for idx, (cbox, ch) in enumerate(zip(char_boxes, chars)):
@@ -172,7 +186,9 @@ def _split_ocr_item_into_words(
                 prev_ch = chars[idx - 1]
                 prev_x1 = max(pt[0] for pt in char_boxes[idx - 1])
                 curr_x0 = min(pt[0] for pt in cbox)
-                if prev_ch not in ("-", ".") and ch not in ("-", ".") and (curr_x0 - prev_x1) > gap_thresh:
+                near_punct = prev_ch in ("-", ".") or ch in ("-", ".")
+                limit = PUNCT_GAP_RATIO * med_char_w if near_punct else gap_thresh
+                if (curr_x0 - prev_x1) > limit:
                     groups.append(([], []))
             groups[-1][0].append(ch)
             groups[-1][1].append(cbox)
@@ -240,7 +256,9 @@ def refine_scan_words_for_regions(
     bgr, scale = _render_page_bgr(page, dpi=SCAN_RENDER_DPI)
     level_bgr = deskew_image(bgr)
     h_px, w_px = level_bgr.shape[:2]
-    ocr = _get_ocr_engine()
+    
+    # --- Claude's Fix 3: Use the high-res crop engine here ---
+    ocr = _get_crop_engine()
 
     refined = [
         w for w in base_words

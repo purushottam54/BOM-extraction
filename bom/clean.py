@@ -5,6 +5,31 @@ import copy
 import re
 from typing import Any
 
+import wordninja
+
+_LONG_ALPHA = re.compile(r"[A-Za-z]{8,}")
+# Common drawing words OCR tends to glue on the end of a name (ASSY, SET, KIT).
+_TRAILING = re.compile(r"(?<=[A-Za-z]{4})(ASSY|SET|KIT)\b", re.IGNORECASE)
+
+def split_glued_words(text: str) -> str:
+    """Re-insert spaces OCR dropped, e.g. BASEPLATE -> BASE PLATE (scan pages only)."""
+    if not text:
+        return text
+    text = _TRAILING.sub(r" \1", text)
+
+    def fix(m: re.Match) -> str:
+        word = m.group(0)
+        parts = wordninja.split(word.lower())
+        if len(parts) < 2 or any(len(p) < 3 for p in parts):
+            return word          # unsure, so leave it alone
+        out, i = [], 0
+        for p in parts:          # keep the original letter case
+            out.append(word[i:i + len(p)])
+            i += len(p)
+        return " ".join(out)
+
+    return _LONG_ALPHA.sub(fix, text)
+
 DELETED_RE = re.compile(
     r"\b(?:DELETED|CANCELLED|CANCELED|OMITTED|NOT\s+USED)\b|\(\s*DELETED\s*\)",
     re.IGNORECASE,
@@ -142,6 +167,15 @@ def clean_bom_rows(rows: list[dict[str, Any]], is_scan: bool = False) -> list[di
         part_number = _clean_nullable_str(row.get("part_number"), is_scan=is_scan)
         description = _clean_nullable_str(row.get("description"), is_scan=is_scan)
         material = _clean_nullable_str(row.get("material"), is_scan=is_scan)
+
+        # --- CLAUDE'S FIX: Apply wordninja splitting ONLY on scans ---
+        if is_scan:
+            if part_number:
+                part_number = split_glued_words(part_number)
+            if description:
+                description = split_glued_words(description)
+            if material:
+                material = split_glued_words(material)
 
         extra: dict[str, Any] = {}
         for ek, ev in (row.get("extra") or {}).items():
