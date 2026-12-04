@@ -20,7 +20,7 @@ MAX_SKEW_DEGREES = 10.0
 OCR_MAX_SIDE_LEN = 2500
 
 # --- Claude's Fix 1: Constants for word splitting ---
-SPACE_GAP_RATIO = 0.45   # gap wider than this x median char width = a space
+SPACE_GAP_RATIO = 1.05   # gap wider than this x median char width = a space
 PUNCT_GAP_RATIO = 1.2    # next to "-" or ".": only a much wider gap splits
 
 _ocr_engine: RapidOCR | None = None
