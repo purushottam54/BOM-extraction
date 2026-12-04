@@ -7,3 +7,6 @@ out/
 *.zip
 .DS_Store
 Thumbs.db
+echo "analyzer-tensor-bom-challenge-pack/" >> .gitignore
+echo "out/" >> .gitignore
+echo "*.pdf" >> .gitignore
