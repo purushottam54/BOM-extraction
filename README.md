@@ -46,8 +46,9 @@ python tests/ocr_vs_text.py       # scan path against the text path on the same 
 These are for development only. The extractor never imports them.
 
 
-### Project Structure
+## Project Structure
 
+```text
 BOM-extraction/
 ├── extract.py                 # Main CLI entry point. Iterates through PDFs and pages.
 ├── requirements.txt           # Python dependencies.
