@@ -4,6 +4,7 @@
 Usage:
     python extract.py <input_pdf_dir> <output_json_dir>
 """
+
 from __future__ import annotations
 
 import argparse
@@ -17,6 +18,7 @@ import pymupdf
 from bom.clean import clean_bom_rows
 from bom.tables import extract_page_boms
 from bom.words import get_page_words, is_scan_page
+from bom.titleblock import find_drawing_number
 
 
 def process_pdf(pdf_path: Path) -> dict:
@@ -26,18 +28,25 @@ def process_pdf(pdf_path: Path) -> dict:
     for page_index, page in enumerate(doc):
         scan = is_scan_page(page)
         words = get_page_words(page)
+        
         raw_boms = extract_page_boms(words, page.rect.width, page.rect.height, is_scan=scan)
+        
+        # Find the assembly number from the title block if there are BOMs on this page
+        drawing_no = find_drawing_number(words, page.rect.width, page.rect.height) if raw_boms else None
+        
         boms = [
             {
-                "assembly": b["assembly"],
+                "assembly": b.get("assembly") or drawing_no,
                 "rows": clean_bom_rows(b["rows"], is_scan=scan),
             }
             for b in raw_boms
         ]
+        
         pages.append({
             "page": page_index + 1,
             "boms": boms,
         })
+        
     return {
         "file": pdf_path.name,
         "pages": pages,

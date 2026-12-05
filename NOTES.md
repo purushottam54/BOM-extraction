@@ -1,28 +1,58 @@
-# Notes — BOM Extraction Challenge
+# NOTES
 
 ## Approach
 
-The pipeline is built around a single coordinate system (PDF points, top-left origin) so the table parser works identically on vector-text and scanned pages:
+1. **Words with positions.** Text pages: PyMuPDF text layer. Scanned pages (fewer than 15 text-layer
+   words): render at 300 dpi, deskew with OpenCV, read with RapidOCR, and convert the boxes back to
+   PDF points so both paths use the same coordinates.
+2. **Find BOM headers.** Header cells are matched against synonym lists (ITEM / POS / S.NO / FIND NO,
+   QTY, PART NO / ARTICLE NO / DRG NO, DESCRIPTION / DESIGNATION / PART NAME / NOMENCLATURE,
+   MATERIAL / MATL). A header needs an item column plus a description or part-number column.
+   Headers containing words like REV, DATE, HOLE or WELD are rejected, which keeps revision, hole,
+   weld and drawing-list tables out. Matching is tolerant of OCR confusions.
+3. **Direction.** Tables read down (header on top) or up (header at the bottom, items numbered upward).
+4. **Rows and columns.** Column bands come from the header cell positions. Rows are anchored on the
+   item-column numbers, so wrapped lines and stacked cells attach to the right row. A table ends at a
+   large vertical gap, a stop keyword (NOTES, REV...), or a break in the item numbering. If OCR drops
+   an item number, the row is recovered from the row pitch. Blocks of the same table are merged.
+5. **Cleaning.** Drop deleted / cancelled / not-used rows. Resolve ditto marks (", -DO-). Convert
+   decimal commas. Keep AR and REF as strings. Split "1 SET" into quantity 1 and `unit: SET`. Split a
+   stacked description + part number. Put unit, level and weight in `extra`. Fix common OCR errors
+   (Ø read as 0, glued words, comma spacing).
+6. **Assembly Number.** Assembly comes from the DRAWING NO. label in the title block (`bom/titleblock.py`).
 
-1. **Word extraction (`bom/words.py`)**: Pages with at least 15 text-layer words use PyMuPDF's `page.get_text("words")`. Scanned pages are rendered at 300 DPI, deskewed via median Hough-line angles, and passed through RapidOCR (`max_side_len=2500`, `return_word_box=True`), splitting OCR lines into words using character-box x-gaps (`1.05 * median_char_width`).
-2. **Header & direction detection (`bom/tables.py`)**: Words are clustered into lines using `0.6 * median_word_height`. Adjacent words are matched longest-first against normalized and OCR-folded (`l/I/1`, `0/O`) header aliases, splitting at reject-keyword barriers (e.g., `DATE`, `APPD`, `SIGN`) so adjacent revision tables do not poison BOM headers. Reading direction (`down` vs `up`) is determined by counting short item tokens in the item column above vs below the header.
-3. **Row & column extraction (`bom/tables.py`)**: Column bands are bounded at midpoints between neighboring header cells. Table bodies stop at another header, non-BOM section keywords (`REV`, `DATE`, `NOTES`, `WELD`, `HOLE`), or vertical gaps larger than `2x` the median row pitch. Item numbers are validated as an increasing run (with single-row OCR digit outlier repair and pitch-based recovery for dropped anchors), and every word is assigned to the nearest anchor's y-band.
-4. **Cleaning (`bom/clean.py`)**: Drops `DELETED`/`CANCELLED`/`OMITTED`/`NOT USED` rows, resolves ditto marks (`"`, `-DO-`, and OCR variants) from the previous row, normalizes quantities/units/decimal commas, splits stacked `description / part no.` cells, and applies scan-only OCR fixes (`Ø` read as `0`/`O`, speckle dots, missing comma spaces).
+## What works
 
-## What Works
+- Row counts match my hand count on all 35 BOM pages across the five sets, and pages without a BOM
+  come out empty. I counted the rows by hand from the PDFs.
+- I checked field values by hand across sets 1, 2, 3, 4 and 5 (text and scanned pages), including 
+  deleted rows, dittos, AR / REF, decimal commas and units.
+- Bottom-up tables, two BOMs on one page, a BOM continuing across sheets, and a BOM split into
+  several column blocks are handled.
 
-- **Text-layer extraction & spatial clustering**: Very robust — `tests/check_counts.py` matches **35 / 35** BOM pages across sets 1–5, and `score.py --validate out/` passes `OK` for all five output files.
-- Handles varied column names/orders, bottom-up and top-down tables, multi-column/continued BOMs on the same page, stacked cells, and non-BOM look-alikes (title blocks, revision tables, notes).
+## What fails or is weak
 
-## What Fails and Why
+- **Scanned pages are the weakest part.** To test them I rendered 21 text-layer BOM pages from sets
+  1-4 to images, ran them through the scan path, and compared with the text path:
+  row counts matched on 18 of 21 pages (228 of 258 rows found). Field agreement was part_number 86%,
+  description 66%, material 83%, quantity 85%. This used clean renders, so real speckled scans are
+  probably worse.
+- **Set 4 p1 and p13 fail that test** (10 of 36 rows and 0 of 3 rows from OCR). Set 4 uses lowercase
+  text. I did not find the cause, so a similar office style could fail the same way on the hidden set.
+- **Descriptions on scans** are the weakest field. wordninja can leave unusual words glued, and
+  `extra.size` text from OCR is not cleaned (for example `FORCYL040` instead of `FOR CYL Ø40`).
+- **I have no answer key.** `score.py` only checks the JSON shape. Row counts are checked by a script
+  against my hand counts. Field values were only spot-checked.
+- **Overfitting risk.** I had only five sets. I audited the code for file-specific strings, page
+  numbers and fixed pixel values and replaced them with relative thresholds, but some tuning toward
+  these sets probably remains.
+- **Header synonyms are risky.** A broader list matched "Name" in a revision table and broke one BOM header, so short generic aliases were removed. Unseen sets may use header words that aren't in the list. Body-stop keywords (REV, DATE, NOTES, WELD, HOLE) end a table at any line containing them, so a part named "WELD NUT" could cut a table short.
+- **Not implemented:** a balloon cross-check, and joining a BOM across sheets in order.
 
-- **OCR on dense A3 scans**: While `check_counts.py` hits 35/35 on the challenge pack's actual pages, our synthetic OCR-vs-text benchmark (`tests/ocr_vs_text.py`, which renders text pages as images and runs them through the scan path) shows that OCR still struggles on dense A3 sheets (`18/21` row count matches; `part_number` 86.0%, `quantity` 84.9%, `material` 82.9%, `description` 61.2%):
-  - **Word gluing & splitting**: RapidOCR frequently glues adjacent words in descriptions (`BEARINGHOUSING`, `HEXHEADBOLT`, `SCREW,CAP`), which hurts word-level description matching, while lowering the character-gap threshold further causes mid-word splits (`HE X`, `p art`).
-  - **Item-number & header misreads**: Small single-digit item numbers (`6` read as `9`) and edge-aligned lowercase headers (`no.` read as `'ou` on set 4) can still cause missed headers or truncated runs.
-- **Stretch goals not implemented**: `assembly` extraction from title blocks, multi-page BOM merging across sheets, and `balloon_check` (circle/leader detection) are not implemented yet.
+## With another week
 
-## What We Would Do With Another Week
-
-1. **Two-pass crop-and-upscale OCR pipeline**: Detect candidate table regions at medium resolution, crop each table tightly with padding, upscale/contrast-normalize the crop, and run a tuned OCR pass (or Tesseract `--psm 6` per cell) so dense A3 descriptions do not suffer from word gluing or downscaling.
-2. **Line-based cell segmentation**: Use OpenCV / PyMuPDF ruling-line detection where tables are ruled to crop individual cells directly rather than relying only on x-midpoints.
-3. **Stretch goals**: Parse `DWG NO` from title blocks for `assembly`, merge continued BOMs across consecutive pages, and add OpenCV Hough-circle + OCR balloon cross-checking.
+- Find why set 4 p1 and p13 fail on OCR, and add a better OCR model or a second pass on table crops.
+- Hand-label more pages for a real answer key and run a proper accuracy test.
+- Add the balloon cross-check.
+- Replace wordninja with a drawing-specific vocabulary (ASSY, DIN, ISO, SHCS...).
+- Test on more drawing styles to find where the header synonyms and the stop rules break.

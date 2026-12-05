@@ -1,52 +1,46 @@
-# BOM Extraction Challenge
+# BOM Extractor
 
-Automated Bill of Materials (BOM) extractor for mechanical engineering drawing PDFs. Extracts structured BOM tables from both vector-text PDFs and scanned drawing sheets into one JSON file per PDF.
+Reads mechanical drawing PDFs, finds every bill of materials (parts list) on every page,
+and writes one JSON file per PDF. It runs fully offline. No LLM or hosted AI is used.
 
-## Prerequisites
+## Install (Python 3.12)
 
-- Python 3.12+
-- No system OCR binary required (uses `rapidocr-onnxruntime` in Python).
-
-## Installation
-
-```powershell
+```bash
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt 
+
+```
+## Run
+
+```
+python extract.py pdfs/ out/
+python score.py --validate out/
 ```
 
-## Usage
+- `pdfs/` holds the drawing PDFs. Every `*.pdf` in the folder is processed.
+- `out/` receives one `<pdf name>.json` per PDF, listing every page (`"boms": []` when a page has no BOM).
+- The first run on scanned pages is slow because OCR runs on each page.
 
-Run on a directory of PDFs with one command:
+## Output format
 
-```powershell
-python extract.py analyzer-tensor-bom-challenge-pack out/
+Each row has `item`, `part_number`, `description`, `material`, `quantity` and `extra`
+(for example `unit`, `level`, `weight_kg`, `remarks`, `size`). Blank or "-" cells are `null`.
+
+## Libraries and why
+
+| Library | Used for |
+|---|---|
+| PyMuPDF | Words with x/y positions from text pages; rendering pages for OCR |
+| OpenCV + NumPy | Deskewing scanned pages |
+| RapidOCR (onnxruntime) | OCR for scanned pages; pip-only, no system install |
+| wordninja | Re-inserting spaces that OCR drops (BASEPLATE becomes BASE PLATE) |
+
+## Tests
+
+```
+python tests/check_counts.py      # row counts per BOM page against hand-counted values
+python tests/ocr_vs_text.py       # scan path against the text path on the same pages
 ```
 
-Validate output format:
-
-```powershell
-python analyzer-tensor-bom-challenge-pack/score.py --validate out/
-```
-
-Run the row-count check and OCR-vs-text diagnostic:
-
-```powershell
-python tests/check_counts.py
-python tests/ocr_vs_text.py
-```
-
-## Libraries Used and Why
-
-- **PyMuPDF (`pymupdf`)**: Fast extraction of positioned text-layer words (`page.get_text("words")`) and high-DPI page rendering (`page.get_pixmap(dpi=300)`) with a single top-left PDF-point coordinate system and no Poppler dependency.
-- **OpenCV (`opencv-python-headless`) + NumPy**: Hough-line skew estimation and affine deskewing for scanned sheets before OCR.
-- **RapidOCR (`rapidocr-onnxruntime`)**: Pure-Python ONNX OCR engine with character-level bounding boxes (`return_word_box=True`) to recover word spacing on scanned drawings without external system binaries.
-- **pytest**: Test runner for validation and diagnostics.
-
-## Project Structure
-
-- `extract.py`: CLI entry point (`python extract.py <pdf_dir> <out_dir>`).
-- `bom/words.py`: Unified word extraction (text layer vs. 300-DPI deskew + RapidOCR).
-- `bom/tables.py`: Line clustering, BOM header detection, reading direction, column bands, row-anchor assignment, and multi-block merging.
-- `bom/clean.py`: Row cleaning (deleted rows, ditto marks, quantity/unit/weight/level parsing, stacked cell splitting, scan OCR fixes).
-- `tests/`: Row-count verification (`check_counts.py`, `expected_counts.py`) and OCR-vs-text benchmark (`ocr_vs_text.py`).
+These are for development only. The extractor never imports them.
