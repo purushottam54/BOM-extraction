@@ -15,7 +15,7 @@ pip install -r requirements.txt
 
 ```
 python extract.py pdfs/ out/
-python score.py --validate out/
+python analyzer-tensor-bom-challenge-pack/score.py --validate out/
 ```
 
 - `pdfs/` holds the drawing PDFs. Every `*.pdf` in the folder is processed.
@@ -44,3 +44,20 @@ python tests/ocr_vs_text.py       # scan path against the text path on the same 
 ```
 
 These are for development only. The extractor never imports them.
+
+
+### Project Structure
+
+BOM-extraction/
+├── extract.py                 # Main CLI entry point. Iterates through PDFs and pages.
+├── requirements.txt           # Python dependencies.
+├── README.md                  # Setup and usage instructions.
+├── NOTES.md                   # Approach, limitations, and future work.
+├── bom/                       # Core logic modules
+│   ├── words.py               # Extracts word coordinates (text layer + RapidOCR).
+│   ├── tables.py              # Detects BOM headers and clusters words into rows/columns.
+│   ├── clean.py               # Cleans data (deleted rows, dittos, quantities, OCR fixes).
+│   └── titleblock.py          # Extracts the drawing/assembly number from the title block.
+└── tests/                     # Development-only validation scripts
+    ├── check_counts.py        # Compares extracted row counts against hand-counted truths.
+    └── ocr_vs_text.py         # Stress-tests OCR by comparing it against the text layer.
