@@ -210,7 +210,11 @@ def _split_cell_groups(
     cells: list[dict[str, Any]],
     line: list[dict[str, Any]],
 ) -> list[list[dict[str, Any]]]:
-    """Split matched cells into separate table headers on repeated core roles or reject barriers."""
+    """Split matched cells into separate table headers on repeated core roles or reject barriers.
+
+    Splitting when a reject keyword (e.g. DATE, APPD, SIGN) sits between two matched cells
+    prevents an adjacent revision table's DESCRIPTION cell from merging into the BOM header.
+    """
     if not cells:
         return []
 
@@ -427,7 +431,11 @@ def _filter_increasing_run(
     anchors: list[tuple[str, float, tuple[str, int]]],
     is_scan: bool = False,
 ) -> list[tuple[str, float, tuple[str, int]]]:
-    """Keep the valid increasing item-number run, repairing single-row OCR digit outliers."""
+    """Keep the valid increasing item-number run, repairing single-row OCR digit outliers.
+
+    If OCR misreads one item (e.g. 6 as 9 in 5, 9, 7, 8), repair the outlier to
+    preserve the run instead of truncating the rest of the table.
+    """
     if not anchors:
         return []
     kept = [anchors[0]]
@@ -655,13 +663,6 @@ def extract_header_rows(
     if not valid_lines:
         return []
 
-    # --- CLAUDE'S BALLOON CHECK EDIT 1: Add bbox to header ---
-    last_y = valid_lines[-1][0]
-    pad = max(med_h, 0.75 * row_pitch)
-    header["bbox"] = (table_x0, min(header_edge, last_y) - pad,
-                      table_x1, max(header_edge, last_y) + pad)
-    # ---------------------------------------------------------
-
     max_valid_dist = abs(valid_lines[-1][0] - header_edge) + 0.5 * med_h
     raw_anchors = [a for a in raw_anchors if abs(a[1] - header_edge) <= max_valid_dist]
     if not raw_anchors:
@@ -788,18 +789,13 @@ def extract_page_boms(
         rows = extract_header_rows(h, headers_sorted, words, page_width, page_height, med_h, is_scan=is_scan)
         if not rows:
             continue
-            
-        # --- CLAUDE'S BALLOON CHECK EDIT 2: Add bboxes to boms ---
         if boms and _should_merge_blocks(boms[-1]["rows"], rows):
             boms[-1]["rows"].extend(rows)
-            boms[-1]["bboxes"].append(h.get("bbox"))
         else:
             boms.append({
                 "assembly": None,
                 "direction": h["direction"],
                 "rows": rows,
-                "bboxes": [h.get("bbox")],
             })
-        # ---------------------------------------------------------
 
     return boms

@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pymupdf
 
-from bom.balloons import balloon_check
 from bom.clean import clean_bom_rows
 from bom.tables import extract_page_boms
 from bom.words import get_page_words, is_scan_page
@@ -43,13 +42,10 @@ def process_pdf(pdf_path: Path) -> dict:
             for b in raw_boms
         ]
         
-        # --- CLAUDE'S BALLOON CHECK EDIT ---
-        entry = {"page": page_index + 1, "boms": boms}
-        if boms:
-            boxes = [bx for b in raw_boms for bx in b.get("bboxes", []) if bx]
-            entry["balloon_check"] = balloon_check(words, page.rect.width, page.rect.height, boms, boxes)
-        
-        pages.append(entry)
+        pages.append({
+            "page": page_index + 1,
+            "boms": boms,
+        })
         
     return {
         "file": pdf_path.name,
