@@ -20,6 +20,8 @@
    stacked description + part number. Put unit, level and weight in `extra`. Fix common OCR errors
    (Ø read as 0, glued words, comma spacing).
 6. **Assembly Number.** Assembly comes from the DRAWING NO. label in the title block (`bom/titleblock.py`).
+7. **Balloon Check.** Items on the drawing are compared with the BOM rows. Numbers sitting alone in
+   the drawing area (not in tables or notes) are treated as balloons.
 
 ## What works
 
@@ -29,6 +31,7 @@
   deleted rows, dittos, AR / REF, decimal commas and units.
 - Bottom-up tables, two BOMs on one page, a BOM continuing across sheets, and a BOM split into
   several column blocks are handled.
+- The balloon check correctly identifies the sample mismatch on Set 1 page 3 (item 8 missing a balloon, balloon 12 missing a row).
 
 ## What fails or is weak
 
@@ -47,12 +50,13 @@
   numbers and fixed pixel values and replaced them with relative thresholds, but some tuning toward
   these sets probably remains.
 - **Header synonyms are risky.** A broader list matched "Name" in a revision table and broke one BOM header, so short generic aliases were removed. Unseen sets may use header words that aren't in the list. Body-stop keywords (REV, DATE, NOTES, WELD, HOLE) end a table at any line containing them, so a part named "WELD NUT" could cut a table short.
-- **Not implemented:** a balloon cross-check, and joining a BOM across sheets in order.
+- **Balloon check is heuristic.** It uses isolated item-like numbers outside BOM tables, with no circle detection, and is exact-match, so pages with dimension numbers or tight spacing may mismatch.
+- **Merged-cell rows** (text spanning several columns) are not handled, and no sample page had one.
+- **Cross-sheet joining** is not implemented; a BOM that continues on the next sheet is kept as two BOMs on two pages, in order.
 
 ## With another week
 
 - Find why set 4 p1 and p13 fail on OCR, and add a better OCR model or a second pass on table crops.
 - Hand-label more pages for a real answer key and run a proper accuracy test.
-- Add the balloon cross-check.
 - Replace wordninja with a drawing-specific vocabulary (ASSY, DIN, ISO, SHCS...).
 - Test on more drawing styles to find where the header synonyms and the stop rules break.
